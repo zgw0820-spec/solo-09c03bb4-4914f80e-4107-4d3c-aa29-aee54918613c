@@ -8,6 +8,8 @@ from app.psf2 import (
     GLYPH_COUNT,
     HEADER_SIZE,
     PSF2_MAGIC,
+    STARTSEQ,
+    TERM,
     FontFormatError,
     Psf2Font,
 )
@@ -30,9 +32,9 @@ def build_raw(table: bytes) -> bytes:
     return header + glyphs + table
 
 
-def expect(category: str, data: bytes):
+def expect(category: str, data: bytes, *, legacy_alias: bool = False):
     with pytest.raises(FontFormatError) as excinfo:
-        Psf2Font.parse(data)
+        Psf2Font.parse(data, legacy_alias=legacy_alias)
     assert excinfo.value.category == category
     return excinfo.value
 
@@ -44,6 +46,15 @@ class TestRoundTrip:
         assert again.bitmaps == font.bitmaps
         assert again.pos_chars == font.pos_chars
         assert again.char_pos == font.char_pos
+
+    def test_build_uses_standard_layout_no_0xfe(self):
+        """成品按标准写法输出：同字位别名相邻、无 0xFE、字位以 0xFF 结束。"""
+        data = make_font().build()
+        glyph_end = HEADER_SIZE + GLYPH_COUNT * GLYPH_BYTES
+        table = data[glyph_end:]
+        assert STARTSEQ not in table
+        # 第 0 字位：两个别名的 UTF-8 直接相邻，随后一个 0xFF
+        assert table.startswith("乙".encode() + "甲".encode() + bytes([TERM]))
 
     def test_header_layout(self):
         data = make_font().build()
@@ -57,6 +68,73 @@ class TestRoundTrip:
     def test_char_pos_lookup(self):
         font = make_font()
         assert font.char_pos == {"甲": 0, "乙": 0, "丙": 5, "丁": 255}
+
+
+class TestStandardAliasParsing:
+    def test_adjacent_utf8_aliases_share_glyph(self):
+        """标准 PSF2：同字位两个单字符别名相邻存放，应正确拆成两个字符。"""
+        table = "乙".encode() + "甲".encode() + b"\xff" + b"\xff" * 255
+        font = Psf2Font.parse(build_raw(table))
+        assert sorted(font.pos_chars[0]) == ["乙", "甲"]
+        assert font.char_pos["甲"] == 0 and font.char_pos["乙"] == 0
+
+    def test_0xfe_sequence_rejected_standard(self):
+        """标准读法：0xFE 起始的双字符序列必须按无效映射拒收。"""
+        table = bytes([STARTSEQ]) + "ab".encode() + b"\xff" + b"\xff" * 255
+        err = expect("无效映射", build_raw(table))
+        assert "多字符序列" in err.detail and "0xFE" in err.detail
+
+    def test_0xfe_sequence_with_leading_codepoint(self):
+        """kbd 写法：0xFE 前的码点也算序列首码点，整体仍是序列，拒收。"""
+        table = "a".encode() + bytes([STARTSEQ]) + "b".encode() + b"\xff" + b"\xff" * 255
+        err = expect("无效映射", build_raw(table))
+        assert "多字符序列" in err.detail and "'ab'" in err.detail
+
+    def test_consecutive_0xfe_rejected(self):
+        table = bytes([STARTSEQ]) + "a".encode() + bytes([STARTSEQ]) + b"b\xff" + b"\xff" * 255
+        expect("无效映射", build_raw(table))
+
+    def test_0xfe_empty_sequence_rejected(self):
+        table = bytes([STARTSEQ, TERM]) + b"\xff" * 255
+        expect("无效映射", build_raw(table))
+
+    def test_0xfe_sequence_truncated(self):
+        table = bytes([STARTSEQ]) + "a".encode()  # 没有结束符
+        expect("截断", build_raw(table))
+
+
+class TestLegacyAliasParsing:
+    def test_legacy_0xfe_separates_aliases(self):
+        """旧成品：0xFE 分隔同字位别名，勾选旧格式后应读出两个单字符别名。"""
+        table = "乙".encode() + bytes([STARTSEQ]) + "甲".encode() + b"\xff" + b"\xff" * 255
+        font = Psf2Font.parse(build_raw(table), legacy_alias=True)
+        assert sorted(font.pos_chars[0]) == ["乙", "甲"]
+        assert font.char_pos["甲"] == 0 and font.char_pos["乙"] == 0
+
+    def test_legacy_file_rejected_without_confirmation(self):
+        """未勾选旧成品时，旧文件按标准读法报多字符序列。"""
+        table = "乙".encode() + bytes([STARTSEQ]) + "甲".encode() + b"\xff" + b"\xff" * 255
+        err = expect("无效映射", build_raw(table))
+        assert "多字符序列" in err.detail
+
+    def test_legacy_roundtrip_normalizes_to_standard(self):
+        """旧成品读入后重新生成，输出必须是标准写法（不再含 0xFE）。"""
+        table = "乙".encode() + bytes([STARTSEQ]) + "甲".encode() + b"\xff" + b"\xff" * 255
+        font = Psf2Font.parse(build_raw(table), legacy_alias=True)
+        out = font.build()
+        glyph_end = HEADER_SIZE + GLYPH_COUNT * GLYPH_BYTES
+        assert STARTSEQ not in out[glyph_end:]
+        again = Psf2Font.parse(out)  # 标准读法即可读回
+        assert sorted(again.pos_chars[0]) == ["乙", "甲"]
+
+    def test_legacy_empty_entry_rejected(self):
+        # 第 0 字位以 0xFE 开头（空项）
+        expect("无效映射", build_raw(b"\xfe" + b"\xff" * 256), legacy_alias=True)
+
+    def test_legacy_multichar_entry_rejected(self):
+        # 旧格式里每个分隔项也必须恰好一个 Unicode 字符
+        table = bytes([STARTSEQ]) + "ab".encode() + b"\xff" + b"\xff" * 255
+        expect("无效映射", build_raw(table), legacy_alias=True)
 
 
 class TestRejections:
@@ -88,20 +166,20 @@ class TestRejections:
         struct.pack_into("<I", data, 12, 0)  # flags = 0
         expect("无效映射", bytes(data))
 
-    def test_multi_char_sequence(self):
-        # 第 0 字位映射到两个字符组成的序列 "ab"（非单字符映射）
-        err = expect("无效映射", build_raw("ab".encode() + b"\xff" + b"\xff" * 255))
-        assert "多字符" in err.detail
-
     def test_duplicate_char(self):
-        # “丙”同时映射到第 0、1 字位
+        # “丙”同时映射到第 0、1 字位（标准相邻写法，各字位单字符）
         table = "丙".encode() + b"\xff" + "丙".encode() + b"\xff" + b"\xff" * 254
         err = expect("无效映射", build_raw(table))
         assert "丙" in err.detail
 
+    def test_duplicate_char_among_adjacent_aliases(self):
+        # 同一字位的相邻别名里出现重复字符（跨字位重复的另一种形态）
+        table = "丙".encode() + "丙".encode() + b"\xff" + b"\xff" * 255
+        expect("无效映射", build_raw(table))
+
     def test_empty_entry(self):
-        # 第 0 字位以 0xFE 开头（空项）
-        expect("无效映射", build_raw(b"\xfe" + b"\xff" * 256))
+        # 0xFE 后没有任何码点就到 0xFF：标准写法下属于空序列项
+        expect("无效映射", build_raw("丙".encode() + b"\xfe\xff" + b"\xff" * 255))
 
     def test_invalid_utf8(self):
         expect("无效映射", build_raw(b"\xc3\x28\xff" + b"\xff" * 255))

@@ -18,12 +18,17 @@ def client():
         yield c
 
 
-def upload(client, base="base.psf2", patch="patch.psf2", chars="", locked=""):
+def upload(client, base="base.psf2", patch="patch.psf2", chars="", locked="",
+           base_legacy=False, patch_legacy=False):
     files = {
         "base_file": (base, (SAMPLES / base).read_bytes(), "application/octet-stream"),
         "patch_file": (patch, (SAMPLES / patch).read_bytes(), "application/octet-stream"),
     }
     data = {"chars": chars, "locked": locked}
+    if base_legacy:
+        data["base_legacy"] = "1"
+    if patch_legacy:
+        data["patch_legacy"] = "1"
     return client.post("/patch", files=files, data=data)
 
 
@@ -139,3 +144,91 @@ class TestRejections:
         again = client.get("/download")
         assert again.status_code == 200
         assert again.content == good  # 仍是上一份成品
+
+
+class TestLegacyAndSequence:
+    def test_legacy_sample_rejected_without_confirmation(self, client):
+        """旧成品按标准读法上传：0xFE 被当成序列起始，报多字符序列且指明底库。"""
+        r = upload(client, base="legacy.psf2", chars=chr(0x4E00))
+        assert r.status_code == 400
+        assert "多字符序列" in r.text
+        assert "底库" in r.text
+
+    def test_seq_sample_always_rejected_even_with_legacy_flag(self, client):
+        """标准序列样例即使误勾旧成品也无法通过：里面是真正的多码点项。"""
+        r1 = upload(client, base="seq.psf2", chars=chr(0x4E00))
+        assert r1.status_code == 400 and "多字符序列" in r1.text
+        r2 = upload(client, base="seq.psf2", chars=chr(0x4E00), base_legacy=True)
+        assert r2.status_code == 400 and "无效映射" in r2.text
+
+    def test_legacy_base_mixed_with_standard_patch(self, client):
+        """旧成品作底库（勾选旧格式）+ 标准补字库，同一次修补混用成功。"""
+        r = upload(client, base="legacy.psf2", chars=chr(0x4E00), locked="200", base_legacy=True)
+        assert r.status_code == 200, r.text
+        product = client.get("/download").content
+        out = Psf2Font.parse(product)  # 成品按标准读法可读
+        # 旧成品里的私用区别名在成品中保留；换字后它与原别名点阵不同，迁到空字位
+        assert chr(0xE000) in out.char_pos and chr(0x4E00) in out.char_pos
+        assert out.char_pos[chr(0xE000)] != out.char_pos[chr(0x4E00)]
+        # 成品是标准写法：映射表不再含 0xFE
+        from app.psf2 import HEADER_SIZE, GLYPH_COUNT, GLYPH_BYTES, STARTSEQ
+        assert STARTSEQ not in product[HEADER_SIZE + GLYPH_COUNT * GLYPH_BYTES :]
+        # 锁定字位原始点阵
+        base = Psf2Font.parse((SAMPLES / "legacy.psf2").read_bytes(), legacy_alias=True)
+        assert out.bitmaps[200] == base.bitmaps[200]
+        # 换字字符的点阵取自标准补字库
+        patch = Psf2Font.parse((SAMPLES / "patch.psf2").read_bytes())
+        assert out.bitmaps[out.char_pos[chr(0x4E00)]] == patch.bitmaps[patch.char_pos[chr(0x4E00)]]
+
+    def test_legacy_patch_mixed_with_standard_base(self, client):
+        """标准底库 + 旧成品补字库（勾选旧格式）混用成功。"""
+        r = upload(client, patch="legacy.psf2", chars=chr(0x4E00), patch_legacy=True)
+        assert r.status_code == 200, r.text
+        out = Psf2Font.parse(client.get("/download").content)
+        legacy = Psf2Font.parse((SAMPLES / "legacy.psf2").read_bytes(), legacy_alias=True)
+        assert out.bitmaps[out.char_pos[chr(0x4E00)]] == legacy.bitmaps[0]
+
+    def test_legacy_product_can_be_base_again_standard_mode(self, client):
+        """旧成品修补后下载的新成品，无需勾选旧格式即可继续作底库。"""
+        r1 = upload(client, base="legacy.psf2", chars=chr(0x4E00), base_legacy=True)
+        assert r1.status_code == 200
+        product = client.get("/download").content
+        files = {
+            "base_file": ("product.psf2", product, "application/octet-stream"),
+            "patch_file": ("patch.psf2", (SAMPLES / "patch.psf2").read_bytes(), "application/octet-stream"),
+        }
+        r2 = client.post("/patch", files=files, data={"chars": chr(0x4E01), "locked": "250"})
+        assert r2.status_code == 200, r2.text
+        assert Psf2Font.parse(client.get("/download").content)
+
+    def test_truncated_upload_identified_by_role(self, client):
+        """截断文件报错时须指明出错的是哪一份上传。"""
+        r_base = upload(client, base="truncated.psf2", chars=chr(0x4E00))
+        assert r_base.status_code == 400 and "截断" in r_base.text and "底库" in r_base.text
+        r_patch = upload(client, patch="truncated.psf2", chars=chr(0x4E00))
+        assert r_patch.status_code == 400 and "截断" in r_patch.text and "补字库" in r_patch.text
+
+    def test_failure_keeps_previous_product_with_legacy_input(self, client):
+        """旧成品混用成功后，再传坏文件失败，上一份成品仍可下载。"""
+        ok = upload(client, base="legacy.psf2", chars=chr(0x4E00), base_legacy=True)
+        assert ok.status_code == 200
+        good = client.get("/download").content
+        bad = upload(client, base="badmagic.psf2", chars=chr(0x4E00))
+        assert bad.status_code == 400 and "坏魔数" in bad.text
+        assert client.get("/download").content == good
+
+
+class TestSamplesPage:
+    def test_new_samples_listed(self, client):
+        r = client.get("/samples")
+        assert r.status_code == 200
+        assert "legacy.psf2" in r.text and "seq.psf2" in r.text
+
+    def test_legacy_sample_downloadable(self, client):
+        r = client.get("/samples/legacy.psf2")
+        assert r.status_code == 200 and r.content[:4] == b"\x72\xb5\x4a\x86"
+
+    def test_home_explains_0xfe_semantics(self, client):
+        r = client.get("/")
+        assert r.status_code == 200
+        assert "旧修字台" in r.text and "base_legacy" in r.text and "patch_legacy" in r.text

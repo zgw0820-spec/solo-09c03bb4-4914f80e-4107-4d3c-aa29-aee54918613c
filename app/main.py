@@ -3,6 +3,10 @@
 旧工具按字位画图标，新菜单按 Unicode 取字。本页上传底库与补字库
 （只收 16×16 点阵、256 字位、单字符映射的 PSF2），把选中字符的点阵
 换成补字库里的点阵，锁定字位原样保留，相同点阵共用字位。
+
+标准 PSF2 中 0xFE 是多字符序列起始标记；旧修字台成品误用 0xFE 分隔
+同一字位的单字符别名。每份上传都带“旧成品”确认框，只有操作者勾选后
+才按旧约定读取该文件，标准字库与旧成品可在同一次修补中混用。
 """
 from __future__ import annotations
 
@@ -23,6 +27,8 @@ SAMPLE_FILES = {
     "base.psf2": "底库样例（U+4E00–U+4EFF，256 字位，点阵两两不同）",
     "patch.psf2": "补字库样例（前 32 字位为 U+4E00–U+4E1F 的新点阵）",
     "shared.psf2": "共享字位样例（10–13、20–21 号字位点阵重复，修补后腾出 4 个空位）",
+    "legacy.psf2": "旧修字台成品样例（0xFE 分隔同字位别名，需勾选“旧成品”按旧格式读）",
+    "seq.psf2": "标准序列样例（含 0xFE 起始的多字符序列，标准读法下应被拒收）",
     "truncated.psf2": "截断样例（点阵数据中途被截断，用于验证拒收）",
     "badmagic.psf2": "坏魔数样例（用于验证拒收）",
 }
@@ -84,12 +90,17 @@ async def do_patch(
     patch_file: UploadFile = File(...),
     chars: str = Form(""),
     locked: str = Form(""),
+    base_legacy: str = Form(""),
+    patch_legacy: str = Form(""),
 ) -> HTMLResponse:
     try:
         base_data = await read_upload(base_file, "底库")
         patch_data = await read_upload(patch_file, "补字库")
-        base = Psf2Font.parse(base_data, name=f"底库 {base_file.filename or ''}".strip())
-        patch = Psf2Font.parse(patch_data, name=f"补字库 {patch_file.filename or ''}".strip())
+        base_name = f"底库 {base_file.filename or ''}".strip()
+        patch_name = f"补字库 {patch_file.filename or ''}".strip()
+        # 只有操作者明确勾选后，才按旧修字台约定（0xFE 分隔别名）读取该上传项
+        base = Psf2Font.parse(base_data, name=base_name, legacy_alias=bool(base_legacy))
+        patch = Psf2Font.parse(patch_data, name=patch_name, legacy_alias=bool(patch_legacy))
         targets = parse_chars(chars)
         locked_set = parse_locked(locked)
         result = patch_font(base, patch, targets, locked_set)
@@ -211,7 +222,14 @@ def render_home() -> str:
 <form method="post" action="/patch" enctype="multipart/form-data">
 <fieldset><legend>字库（只收 16×16 点阵、256 字位、单字符映射的 PSF2）</legend>
 <label>底库（.psf2）</label><input type="file" name="base_file" required>
+<label><input type="checkbox" name="base_legacy" value="1">
+该底库是<b>旧修字台下载的成品</b>（按旧格式读：0xFE 分隔同一字位的别名）</label>
 <label>补字库（.psf2）</label><input type="file" name="patch_file" required>
+<label><input type="checkbox" name="patch_legacy" value="1">
+该补字库是<b>旧修字台下载的成品</b>（按旧格式读：0xFE 分隔同一字位的别名）</label>
+<p class="note">标准 PSF2 里 0xFE 是多字符序列的起始标记（序列映射一律拒收）；
+旧修字台误把 0xFE 当作同一字位内单字符别名的分隔符。仅当操作者确认某份上传文件
+确实是旧成品时才勾选对应项，标准字库切勿勾选——标准字库与旧成品可在同一次修补中混用。</p>
 </fieldset>
 <fieldset><legend>修补参数</legend>
 <label>要换的字符（直接键入，空白和逗号只作分隔）</label>
@@ -222,13 +240,16 @@ def render_home() -> str:
 <button type="submit">开始修补</button>
 </form>
 <h2>拒收与报错</h2>
-<p class="note">坏魔数、截断、无效映射、规格不符（非 16×16 / 非 256 字位 / 缺映射表）、缺字、
-装不下都会报出原因；修补失败不影响已生成的成品，上一份成品仍可下载。</p>
+<p class="note">坏魔数、截断、无效映射（含标准 PSF2 的多字符序列、缺映射表）、
+规格不符（非 16×16 / 非 256 字位）、缺字、装不下都会报出原因并指明是哪一份上传文件；
+修补失败不影响已生成的成品，上一份成品仍可下载。</p>
 <h2>样库</h2>
 <ul>
 <li><a href="/samples/base.psf2">base.psf2</a>：底库样例（U+4E00–U+4EFF，256 字位）</li>
 <li><a href="/samples/patch.psf2">patch.psf2</a>：补字库样例（前 32 字位为 U+4E00–U+4E1F 的新点阵）</li>
 <li><a href="/samples/shared.psf2">shared.psf2</a>：共享字位样例（多字位点阵重复，修补后可腾出空位）</li>
+<li><a href="/samples/legacy.psf2">legacy.psf2</a>：旧成品样例（0xFE 分隔别名；标准读法报多字符序列，勾选“旧成品”后可读）</li>
+<li><a href="/samples/seq.psf2">seq.psf2</a>：标准序列样例（0xFE 起始的多字符序列，标准读法下拒收）</li>
 <li><a href="/samples/truncated.psf2">truncated.psf2</a>：截断样例（点阵数据被截断，用于验证拒收）</li>
 <li><a href="/samples/badmagic.psf2">badmagic.psf2</a>：坏魔数样例（用于验证拒收）</li>
 </ul>
@@ -257,8 +278,8 @@ def render_success(result: PatchResult, filename: str) -> str:
 <tr><th>锁定字位</th><td>{esc(locked_text)}</td></tr>
 </table>
 <p><a href="/download"><button>下载成品 {esc(filename)}</button></a></p>
-<p class='note'>成品仍是 16×16、256 字位、单字符映射的 PSF2，可再作底库继续修补；
-按字位和按字符读回的点阵均已通过本次修补校验。</p>
+<p class='note'>成品仍是 16×16、256 字位、单字符映射的标准 PSF2（同字位别名直接相邻、
+不再写 0xFE 分隔），可再作底库继续修补；按字位和按字符读回的点阵均已通过本次修补校验。</p>
 {moves_table}
 <p><a href="/">返回修字台</a></p>"""
 
